@@ -1,6 +1,5 @@
 use crate::api::models::tb303::{TB303Bar, TB303Pattern, TB303Step};
-use crate::authentication::{try_extract_user_id, UserId};
-use crate::configuration::CognitoSettings;
+use crate::authentication::{try_extract_user_id, JwtVerifier, UserId};
 use crate::routes::patterns::PatternErrorResponse;
 use crate::utils::error_chain_fmt;
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
@@ -191,14 +190,14 @@ pub async fn get_random_tb303_pattern(
         ("token" = [])
     ),
 )]
-#[tracing::instrument(name = "Getting TB303 pattern by ID", skip(pool, cognito))]
+#[tracing::instrument(name = "Getting TB303 pattern by ID", skip(pool, verifier))]
 pub async fn get_tb303_pattern(
     req: HttpRequest,
     pool: web::Data<PgPool>,
-    cognito: web::Data<CognitoSettings>,
+    verifier: web::Data<JwtVerifier>,
     pattern_id: web::Path<Uuid>,
 ) -> Result<web::Json<TB303Pattern>, GetPatternError> {
-    let user_id = try_extract_user_id(req.headers(), &cognito).await;
+    let user_id = try_extract_user_id(req.headers(), &verifier).await;
     let pattern_id = pattern_id.into_inner();
 
     let pattern = fetch_pattern_by_id(pool.as_ref(), pattern_id, user_id).await?;
