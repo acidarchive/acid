@@ -1,4 +1,16 @@
 # 🎛️ Acid Archive Changelog
+## [0.0.1-alpha.22] - 2026-12-28
+
+### ⚙️ Miscellaneous
+
+- Decouple auth from Cognito to allow local testing
+
+
+### 🌀 Added
+
+- Enable manual run
+
+
 ## [0.0.1-alpha.21] - 2026-04-21
 
 ### 🔧 Fixed
@@ -161,7 +173,8 @@
 - Init
 
 
-[0.0.1-alpha.21]: https://github.com/acidarchive/acid/compare/v0.0.1-alpha.20..0.0.1-alpha.21
+[0.0.1-alpha.22]: https://github.com/acidarchive/acid/compare/v0.0.1-alpha.21..0.0.1-alpha.22
+[0.0.1-alpha.21]: https://github.com/acidarchive/acid/compare/v0.0.1-alpha.20..v0.0.1-alpha.21
 [0.0.1-alpha.20]: https://github.com/acidarchive/acid/compare/v0.0.1-alpha.19..v0.0.1-alpha.20
 [0.0.1-alpha.19]: https://github.com/acidarchive/acid/compare/v0.0.1-alpha.18..v0.0.1-alpha.19
 [0.0.1-alpha.18]: https://github.com/acidarchive/acid/compare/v0.0.1-alpha.17..v0.0.1-alpha.18
