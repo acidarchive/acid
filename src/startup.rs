@@ -1,5 +1,5 @@
 use crate::api_docs::ApiDoc;
-use crate::authentication::reject_unauthorized_users;
+use crate::authentication::{reject_unauthorized_users, JwtVerifier};
 use crate::configuration::{DatabaseSettings, Settings};
 use crate::routes::{health_check, patterns, uploads, users};
 use crate::s3_client::S3Client;
@@ -57,7 +57,7 @@ async fn run(
     s3_client: S3Client,
 ) -> Result<Server, anyhow::Error> {
     let db_pool = Data::new(db_pool);
-    let cognito_settings = Data::new(cognito_settings);
+    let jwt_verifier = Data::new(JwtVerifier::new(&cognito_settings));
     let s3_client = Data::new(s3_client);
 
     let server = HttpServer::new(move || {
@@ -120,7 +120,7 @@ async fn run(
             )
             .route("/health_check", web::get().to(health_check))
             .app_data(db_pool.clone())
-            .app_data(cognito_settings.clone())
+            .app_data(jwt_verifier.clone())
             .app_data(s3_client.clone())
             .app_data(ApiError::json_error(JsonConfig::default()))
     })

@@ -2,12 +2,13 @@ use acid::configuration::{get_configuration, CognitoSettings, DatabaseSettings, 
 use acid::startup::{get_connection_pool, Application};
 use acid::telemetry::{get_subscriber, init_subscriber};
 use dotenvy::dotenv;
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use once_cell::sync::Lazy;
-use reqwest::Client;
 use secrecy::Secret;
-use serde::{Deserialize, Serialize};
 use sqlx::{Connection, Executor, PgConnection, PgPool};
 use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // Ensure that the `tracing` stack is only initialised once using `once_cell`
 static TRACING: Lazy<()> = Lazy::new(|| {
@@ -23,76 +24,40 @@ static TRACING: Lazy<()> = Lazy::new(|| {
     };
 });
 
-#[derive(Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct CognitoAuthRequest {
-    auth_parameters: std::collections::HashMap<String, String>,
-    auth_flow: String,
-    client_id: String,
+pub const TEST_KID: &str = "test-key-1";
+pub const TEST_SIGNING_KEY: &[u8] = include_bytes!("../fixtures/test_signing_key.pem");
+/// A valid RSA key that is not published in the JWKS: tokens signed with it must be rejected.
+pub const UNTRUSTED_SIGNING_KEY: &[u8] = include_bytes!("../fixtures/untrusted_signing_key.pem");
+const TEST_JWKS: &str = include_str!("../fixtures/jwks.json");
+
+const TEST_COGNITO_REGION: &str = "eu-test-1";
+const TEST_USER_POOL_ID: &str = "eu-test-1_TestPool";
+const TEST_USER_POOL_CLIENT_ID: &str = "test-client-id";
+
+pub struct TestUser {
+    pub user_id: Uuid,
+    pub username: String,
 }
 
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "PascalCase")]
-pub struct CognitoAuthResponse {
-    authentication_result: Option<AuthenticationResult>,
+pub fn jwks_response() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(TEST_JWKS, "application/json")
 }
 
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "PascalCase")]
-pub struct AuthenticationResult {
-    pub id_token: String,
-}
-
-pub async fn get_user_token(
-    username: &str,
-    password: &str,
-    client_id: &str,
-    cognito_region: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let mut auth_params = std::collections::HashMap::new();
-    auth_params.insert("USERNAME".to_string(), username.to_string());
-    auth_params.insert("PASSWORD".to_string(), password.to_string());
-
-    let body = CognitoAuthRequest {
-        auth_flow: "USER_PASSWORD_AUTH".to_string(),
-        auth_parameters: auth_params,
-        client_id: client_id.to_string(),
-    };
-
-    let url = format!("https://cognito-idp.{cognito_region}.amazonaws.com/");
-
-    let client = Client::new();
-    let response = client
-        .post(&url)
-        .header(
-            "X-Amz-Target",
-            "AWSCognitoIdentityProviderService.InitiateAuth",
-        )
-        .header("Content-Type", "application/x-amz-json-1.1")
-        .json(&body)
-        .send()
-        .await
-        .expect("Failed to send request to Cognito");
-
-    if !response.status().is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(format!("Failed to authenticate: {error_text}").into());
-    }
-
-    let auth_response: CognitoAuthResponse = response.json().await?;
-
-    auth_response
-        .authentication_result
-        .ok_or_else(|| "No authentication result returned".into())
-        .map(|result| result.id_token)
+pub fn sign_token(claims: &serde_json::Value, key_pem: &[u8], kid: Option<&str>) -> String {
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = kid.map(str::to_string);
+    let key = EncodingKey::from_rsa_pem(key_pem).expect("Invalid test signing key");
+    encode(&header, claims, &key).expect("Failed to sign test token")
 }
 
 pub struct TestApp {
     pub address: String,
     pub db_pool: PgPool,
-    pub api_client: Client,
+    pub api_client: reqwest::Client,
     pub cognito: CognitoSettings,
     pub s3: S3Settings,
+    pub test_user: TestUser,
+    pub jwks_server: MockServer,
 }
 
 impl TestApp {
@@ -301,25 +266,37 @@ impl TestApp {
         body["key"].as_str().unwrap().to_string()
     }
 
-    pub async fn get_test_user_token(&self) -> String {
-        get_user_token(
-            dotenvy::var("TEST_USER_USERNAME").unwrap().as_str(),
-            dotenvy::var("TEST_USER_PASSWORD").unwrap().as_str(),
-            &self.cognito.user_pool_client_id,
-            &self.cognito.region,
+    pub fn id_token_claims(&self, sub: &str) -> serde_json::Value {
+        let now = chrono::Utc::now().timestamp();
+        serde_json::json!({
+            "sub": sub,
+            "aud": self.cognito.user_pool_client_id,
+            "iss": self.cognito.issuer(),
+            "token_use": "id",
+            "iat": now,
+            "exp": now + 3600,
+            "cognito:username": sub,
+        })
+    }
+
+    pub fn token_for(&self, user_id: &Uuid) -> String {
+        sign_token(
+            &self.id_token_claims(&user_id.to_string()),
+            TEST_SIGNING_KEY,
+            Some(TEST_KID),
         )
-        .await
-        .expect("Failed to get test user token")
+    }
+
+    pub async fn get_test_user_token(&self) -> String {
+        self.token_for(&self.test_user.user_id)
     }
 
     pub async fn get_test_user_id(&self) -> Uuid {
-        let user_id = dotenvy::var("TEST_USER_ID").unwrap();
-
-        Uuid::parse_str(user_id.as_str()).expect("Failed to parse test user ID")
+        self.test_user.user_id
     }
 
     pub async fn get_test_username(&self) -> String {
-        dotenvy::var("TEST_USER_USERNAME").unwrap()
+        self.test_user.username.clone()
     }
 
     pub async fn create_test_user(&self, user_id: &Uuid) {
@@ -374,6 +351,13 @@ pub async fn spawn_app() -> TestApp {
 
     dotenv().ok();
 
+    let jwks_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/jwks.json"))
+        .respond_with(jwks_response())
+        .mount(&jwks_server)
+        .await;
+
     // randomize configuration to ensure test isolation
     let configuration = {
         let mut c = get_configuration().expect("Failed to read configuration.");
@@ -381,10 +365,21 @@ pub async fn spawn_app() -> TestApp {
         c.application.port = 0;
         // Use a fake endpoint for tests - presigned URLs will point here
         c.s3.endpoint_url = Some("http://localhost:4566".to_string());
+        c.cognito = CognitoSettings {
+            region: TEST_COGNITO_REGION.to_string(),
+            user_pool_id: TEST_USER_POOL_ID.to_string(),
+            user_pool_client_id: TEST_USER_POOL_CLIENT_ID.to_string(),
+            issuer: Some(jwks_server.uri()),
+        };
         c
     };
 
-    configure_database(&configuration.database).await;
+    let test_user = TestUser {
+        user_id: Uuid::new_v4(),
+        username: format!("test-user-{}", Uuid::new_v4().simple()),
+    };
+
+    configure_database(&configuration.database, &test_user).await;
 
     let application = Application::build(configuration.clone())
         .await
@@ -398,18 +393,18 @@ pub async fn spawn_app() -> TestApp {
         .build()
         .unwrap();
 
-    let test_app = TestApp {
+    TestApp {
         address: format!("http://localhost:{application_port}"),
         db_pool: get_connection_pool(&configuration.database),
         api_client: client,
         cognito: configuration.cognito,
         s3: configuration.s3,
-    };
-
-    test_app
+        test_user,
+        jwks_server,
+    }
 }
 
-async fn configure_database(config: &DatabaseSettings) -> PgPool {
+async fn configure_database(config: &DatabaseSettings, test_user: &TestUser) -> PgPool {
     // create database
     let maintenance_settings = DatabaseSettings {
         database_name: "postgres".to_string(),
@@ -439,14 +434,10 @@ async fn configure_database(config: &DatabaseSettings) -> PgPool {
         .await
         .expect("Failed to clean test database");
 
-    let user_id = Uuid::parse_str(&dotenvy::var("TEST_USER_ID").unwrap())
-        .expect("Failed to parse test user ID");
-    let username = dotenvy::var("TEST_USER_USERNAME").unwrap();
-
     sqlx::query!(
         "INSERT INTO users (user_id, username) VALUES ($1, $2)",
-        user_id,
-        username
+        test_user.user_id,
+        test_user.username
     )
     .execute(&connection_pool)
     .await

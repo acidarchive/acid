@@ -35,6 +35,26 @@ pub struct CognitoSettings {
     pub region: String,
     pub user_pool_id: String,
     pub user_pool_client_id: String,
+    /// Overrides the token issuer (and therefore where the JWKS is fetched from).
+    /// Leave unset in production: it is derived from `region` and `user_pool_id`.
+    #[serde(default)]
+    pub issuer: Option<String>,
+}
+
+impl CognitoSettings {
+    pub fn issuer(&self) -> String {
+        match &self.issuer {
+            Some(issuer) => issuer.trim_end_matches('/').to_string(),
+            None => format!(
+                "https://cognito-idp.{}.amazonaws.com/{}",
+                self.region, self.user_pool_id
+            ),
+        }
+    }
+
+    pub fn jwks_url(&self) -> String {
+        format!("{}/.well-known/jwks.json", self.issuer())
+    }
 }
 
 #[derive(serde::Deserialize, Clone, Debug)]
